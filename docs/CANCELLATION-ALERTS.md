@@ -85,4 +85,6 @@ an unavailable trader after storage reads succeed. Eleven tests cover the origin
 cancellation cases plus health debounce, incident persistence, bounded application
 starts and maintenance/storage failure gates. No trader tables are modified by
 the observer itself. See the recovery document for administrator-only service
-recovery and the separate, still-pending controlled scheduled-reboot action.
+recovery and the controlled scheduled-reboot action, installed and verified after
+administrator approval on 6 December. Its first scheduled run is 7 December at
+07:00 Europe/London.

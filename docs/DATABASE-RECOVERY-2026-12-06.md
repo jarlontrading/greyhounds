@@ -33,8 +33,7 @@ Verify downstream settlement separately; a local close alone is not proof of it.
 - Windows MariaDB service failure policy: three normal restarts, 60-second delay.
 - `Watch-MariaDBService.ps1`: independent SYSTEM task every two minutes and at
   startup, normal starts only, capped at three attempts per hour and at least five
-  minutes apart. Never deletes, edits or replaces DB logs. The newer source adds
-  atomic state updates; copying that source requires the pending administrator step.
+  minutes apart. Atomic state updates. Never deletes, edits or replaces DB logs.
 - `cancellation_alerts.py`: continues running when trader SQL or APIs fail. With
   separately approved `healthAlertsEnabled` configuration, after
   a persistent 30-second incident is observed, queues storage/API outage alerts
@@ -56,11 +55,14 @@ outside Git. Startup failures never trigger financial transaction heuristics.
 
 ## Controlled future reboot
 
-**Prepared, not applied:** Windows canceled the administrator prompt for this
-change. The existing forced-reboot action remains in place. Normal service
-recovery and the user-session application monitor are active independently.
+**Installed and verified on 6 December:** administrator approval completed. The
+daily task now runs the protected controlled-shutdown script as SYSTEM. Protected
+reboot and service-watchdog script hashes match the reviewed repository sources.
+Next scheduled run: **7 December 2026 at 07:00 Europe/London**. Both web APIs
+returned HTTP 200 after installation. ObserveOnly was checked; an actual reboot
+was not triggered during installation. Review the first real scheduled run.
 
-`Restart-TraderMachine.ps1` is prepared to replace the daily reboot action while
+`Restart-TraderMachine.ps1` now runs as the daily reboot action while
 preserving its existing trigger. It marks planned maintenance, stops MariaDB
 normally, allows 180 seconds for service stop plus 30 seconds for process exit,
 requests an OS flush of the coordinator file if it still exists, and only then
@@ -104,14 +106,15 @@ Suggested migration gates:
 
 No SQLite cutover has been performed during this incident.
 
-Pending controlled-reboot installation, from an administrator PowerShell:
+To reinstall the controlled-reboot procedure, from an administrator PowerShell:
 
 ```powershell
 & 'D:\Codex\racing\racingtrader\Monitoring\Install-MariaDBNormalRecovery.ps1' -ConfigureControlledReboot
 ```
 
 It updates the next scheduled action; the installer does not request an immediate
-reboot. Until applied, keep treating the existing forced-reboot action as unresolved.
+reboot. The original scheduled task XML is preserved in the protected recovery
+directory for rollback.
 
 Recovery follow-up: six Remington races are closed and inactive but still have
 unsettled winner selections. Their closure was not final settlement. Ocean sync
