@@ -8,7 +8,8 @@ complete source-card cancellation evidence. Missing races, stale prices and a
 merely suspended card never establish cancellation. US-only meetings absent from
 Sporting Life still need official evidence and operator confirmation.
 
-`cancellation_alerts.py` is a separate, read-only observer for both local databases.
+`cancellation_alerts.py` reads both local databases and has optional bounded
+application-start recovery, enabled on 6 December 2026 (see DATABASE-RECOVERY-2026-12-06.md).
 It adds no remote dependency to trading and requires no trader restart. It polls
 committed cancellation records approximately every ten seconds plus query time:
 
@@ -77,3 +78,11 @@ through the live SQLite monitor and acknowledged at **11:17:10 UTC**, with zero
 retries; its arrival was also verified visually in Telegram. Both database
 sources are healthy, the channel is configured and there are no pending notices.
 The observer's MariaDB subprocesses run with CREATE_NO_WINDOW on Windows.
+
+6 December: storage/API health incidents and recoveries now use the same durable
+Telegram outbox. The monitor survives database connection failures and can start
+an unavailable trader after storage reads succeed. Eleven tests cover the original
+cancellation cases plus health debounce, incident persistence, bounded application
+starts and maintenance/storage failure gates. No trader tables are modified by
+the observer itself. See the recovery document for administrator-only service
+recovery and the separate, still-pending controlled scheduled-reboot action.

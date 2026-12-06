@@ -84,6 +84,45 @@ class CancellationAlertsTests(unittest.TestCase):
         self.assertEqual(len(self.pending()), 2)
         self.assertIn("NEEDS ATTENTION", self.pending()[1][0])
 
+    def test_health_alert_debounce_and_restart_persistence(self):
+        alerts.health_incident(self.db, "Racing/storage", True, "Database unavailable", now=100)
+        alerts.health_incident(self.db, "Racing/storage", True, "Database unavailable", now=129)
+        self.assertEqual(self.pending(), [])
+        self.db.close()
+        self.db = alerts.open_state(self.path)
+        alerts.health_incident(self.db, "Racing/storage", True, "Database unavailable", now=130)
+        alerts.health_incident(self.db, "Racing/storage", True, "Database unavailable", now=150)
+        self.assertEqual(len(self.pending()), 1)
+        alerts.health_incident(self.db, "Racing/storage", False, "Database available", now=160)
+        self.assertEqual(len(self.pending()), 2)
+        self.assertIn("RECOVERED", self.pending()[1][0])
+
+    def test_short_health_failure_is_silent(self):
+        alerts.health_incident(self.db, "test", True, "Unavailable", now=100)
+        alerts.health_incident(self.db, "test", False, "Available", now=110)
+        self.assertEqual(self.pending(), [])
+
+    def test_app_start_attempts_are_bounded_and_persisted(self):
+        self.assertTrue(alerts.reserve_app_start(self.db, "Racing", now=100))
+        self.assertFalse(alerts.reserve_app_start(self.db, "Racing", now=101))
+        self.assertTrue(alerts.reserve_app_start(self.db, "Racing", now=160))
+        self.assertTrue(alerts.reserve_app_start(self.db, "Racing", now=220))
+        self.db.close()
+        self.db = alerts.open_state(self.path)
+        self.assertFalse(alerts.reserve_app_start(self.db, "Racing", now=300))
+        self.assertTrue(alerts.reserve_app_start(self.db, "Racing", now=4000))
+
+    def test_no_app_start_when_storage_is_down_or_maintenance_paused(self):
+        from unittest.mock import patch
+        app = dict(name="Racing", recoverApplication=True, baseUrl="http://127.0.0.1:5187",
+                   launcher="unused", pauseFile=str(Path(self.directory.name) / "pause"))
+        with patch.object(alerts.urllib.request, "urlopen", side_effect=OSError), patch.object(alerts.subprocess, "Popen") as start:
+            alerts.check_app(self.db, app, False)
+            start.assert_not_called()
+            Path(app["pauseFile"]).touch()
+            alerts.check_app(self.db, app, True)
+            start.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

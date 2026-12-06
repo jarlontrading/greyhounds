@@ -1,4 +1,6 @@
-"""Read-only cancellation observer. Telegram failures never block either trader.
+"""Cancellation/health observer with optional bounded application startup.
+
+Trader SQL access is read-only. Telegram failures never block either trader.
 
 Only committed confirmations are announced; a missing card is not evidence.
 SQLite retains notices across process restarts. A lost Telegram response can
@@ -40,6 +42,9 @@ def open_state(path):
             next_attempt REAL NOT NULL DEFAULT 0, last_error TEXT);
         CREATE TABLE IF NOT EXISTS observed (
             scope TEXT PRIMARY KEY, revision TEXT NOT NULL, updated_utc TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS health_incidents (
+            scope TEXT PRIMARY KEY, started REAL NOT NULL, alerted INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS app_starts (scope TEXT NOT NULL, attempted REAL NOT NULL);
     """)
     return db
 
@@ -47,6 +52,58 @@ def open_state(path):
 def enqueue(db, key, text):
     db.execute("INSERT OR IGNORE INTO notices(notice_key,body,created_utc) VALUES(?,?,?)",
                (key, text, utcnow()))
+
+
+def health_incident(db, scope, bad, detail, now=None):
+    now = time.time() if now is None else now
+    incident = db.execute("SELECT started,alerted FROM health_incidents WHERE scope=?", (scope,)).fetchone()
+    with db:
+        if bad:
+            if incident is None:
+                db.execute("INSERT INTO health_incidents VALUES(?,?,0)", (scope, now))
+            elif now - incident[0] >= 30 and not incident[1]:
+                enqueue(db, f"health/{scope}/{incident[0]}/down", "TRADER ALERT\n" + detail)
+                db.execute("UPDATE health_incidents SET alerted=1 WHERE scope=?", (scope,))
+        elif incident:
+            if incident[1]:
+                enqueue(db, f"health/{scope}/{incident[0]}/up", "RECOVERED\n" + detail)
+            db.execute("DELETE FROM health_incidents WHERE scope=?", (scope,))
+
+
+def reserve_app_start(db, name, now=None):
+    now = time.time() if now is None else now
+    with db:
+        db.execute("DELETE FROM app_starts WHERE attempted<?", (now - 3600,))
+        attempts = db.execute("SELECT attempted FROM app_starts WHERE scope=? ORDER BY attempted", (name,)).fetchall()
+        if len(attempts) >= 3 or attempts and now - attempts[-1][0] < 60:
+            return False
+        db.execute("INSERT INTO app_starts VALUES(?,?)", (name, now))
+    return True
+
+
+def check_app(db, app, storage_healthy):
+    # Recovery is explicitly enabled in private runtime configuration. Tests and
+    # read-only mode never launch applications. A pause file permits maintenance.
+    if not app.get("recoverApplication"):
+        return None
+    scope = app["name"] + "/application"
+    healthy = False
+    try:
+        with urllib.request.urlopen(app["baseUrl"] + "/api/status", timeout=3) as response:
+            status = json.load(response)
+            healthy = response.status == 200 and isinstance(status, dict)
+    except Exception:
+        pass
+    if app.get("healthAlertsEnabled", False):
+        health_incident(db, scope, not healthy, app["name"] + (" application API is available again." if healthy else
+            " application API is unavailable. Automatic normal startup is attempted only while local storage reads succeed; check pricing, suspensions and resulting."))
+    paused = Path(app["pauseFile"]).exists()
+    if not healthy and storage_healthy and not paused and reserve_app_start(db, scope):
+        powershell = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        subprocess.Popen([powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", app["launcher"]],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+    return {"apiAvailable": healthy, "recoveryPaused": paused}
 
 
 def observe(db, app, row):
@@ -186,13 +243,25 @@ def run(config, once=False, read_only=False):
         while True:
             status = {"checkedUtc": utcnow(), "sources": {}}
             for app in config["apps"]:
+                storage_healthy = False
                 try:
                     rows = query_rows(config, app)
                     for row in rows:
                         observe(db, app["name"], row)
                     status["sources"][app["name"]] = {"ok": True, "confirmations": len(rows)}
+                    storage_healthy = True
                 except Exception as error:
                     status["sources"][app["name"]] = {"ok": False, "error": type(error).__name__}
+                if config.get("monitorStorageHealth") and config.get("healthAlertsEnabled", False):
+                    health_incident(db, app["name"] + "/storage", not storage_healthy,
+                        app["name"] + (" local storage reads are available again; application recovery is checked separately." if storage_healthy else
+                        " local storage reads are unavailable. Pricing/OFF/result publication may be interrupted. Normal MariaDB recovery retries are bounded; recovery-log repair needs operator review."))
+                try:
+                    application = check_app(db, app, storage_healthy)
+                    if application is not None:
+                        status["sources"][app["name"]]["application"] = application
+                except Exception as error:
+                    status["sources"][app["name"]]["applicationRecoveryError"] = type(error).__name__
             try:
                 secrets = env_file(config["telegramFile"])
                 status["channelConfigured"] = bool(secrets.get("SPORTUNO_ALERT_TELEGRAM_CHAT_ID"))
