@@ -84,6 +84,9 @@ internal static class GreyhoundShowMarketTests
         check(RacingResultRepository.SettleWithout(withoutSelections, positions, true), "Betting-without settles from known remaining finishers");
         check(withoutSelections.Single(s => s.Identifier == "02").Result == "1" && withoutSelections.Count(s => s.Result == "1") == 1,
             "Second finisher wins the market excluding the first finisher");
+        var tiedPositions = new Dictionary<string,int>(positions) { ["trap:3"] = 2 };
+        RacingResultRepository.SettleWithout(withoutSelections, tiedPositions, true);
+        check(withoutSelections.Count(s=>s.Result=="1")==2, "Betting-without preserves both joint best remaining finishers");
         var outside = new List<PricingRunner> { f.Runners[3], f.Runners[4] };
         var partial = new ResultPage(f.Race.EventId, 4, "test", podium, null, true);
         check(!RacingResultRepository.SettleMatch(outside, positions), "Two dogs outside the podium are not guessed into an order");
@@ -103,7 +106,7 @@ internal static class GreyhoundShowMarketTests
         var json = JsonSerializer.Serialize(new { props = new { pageProps = new { race = new { runs = fullRuns } } } });
         using var http = new HttpClient();
         var client = new RacingResultClient(http, null!, NullLogger<RacingResultClient>.Instance);
-        var dateText = f.Now.ToString("ddd d MMMM yyyy", System.Globalization.CultureInfo.InvariantCulture);
+        var dateText = DateTimeOffset.FromUnixTimeSeconds(f.Race.StartTimeUnix).ToLocalTime().ToString("ddd d MMMM yyyy", System.Globalization.CultureInfo.InvariantCulture);
         var document = new HtmlParser().ParseDocument($"<body>{dateText} Final Result 6 ran<script id='__NEXT_DATA__'>{json}</script></body>");
         var full = client.ParseDogDocument(new(f.Race.EventId, 4, f.Race.Meeting, f.Race.Name, f.Race.StartTimeUnix), "test", document);
         check(full.IsFinal && full.ExpectedRunnerCount == 6 && full.Runners.Count == 6 && full.Runners.Count(r => r.Position is null) == 3,

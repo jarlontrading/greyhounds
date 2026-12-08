@@ -714,7 +714,9 @@ internal sealed class RacingResultWorker(
                 var results = ResultSourceRace.ReadAsync([
                     token => betfredResultClient.FindResultsAsync(candidates, token),
                     async token => { await client.FindResultsAsync(candidates, token,
-                        async (page, ct) => { await ProcessResultAsync(page, candidates, ct); }); return []; },
+                        // The scan budget bounds page reads, not a settlement already
+                        // accepted. Finish its DB commit/publication on the host token.
+                        async (page, _) => { await ProcessResultAsync(page, candidates, stoppingToken); }); return []; },
                     token => betsApiResultClient.FindResultsAsync(candidates, token)],
                     ex => logger.LogWarning("Independent result source unavailable: {ErrorType}.", ex.GetType().Name), stoppingToken);
                 var settledEventIds = new HashSet<long>();
