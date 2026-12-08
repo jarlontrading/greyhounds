@@ -14,6 +14,40 @@ internal sealed class BetAhoyFeed(IConfiguration configuration, ILogger<BetAhoyF
     private readonly ConcurrentDictionary<string, Outcome> _outcomes = new();
     private readonly ConcurrentDictionary<string, Offer> _offers = new();
     private readonly object _gate = new();
+    private bool _socketConnected;
+    private DateTime? _lastFrameUtc, _lastDataUtc, _lastOffUtc;
+    private string? _lastError;
+    private int _recoveries, _offSignals;
+
+    public object Status
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var now = DateTime.UtcNow;
+                var enabled = configuration.GetValue("BetAhoy:Enabled", false);
+                return new { enabled, useOff = configuration.GetValue("BetAhoy:UseOff", false),
+                    healthy = enabled && _socketConnected && _lastFrameUtc is { } frame &&
+                        now - frame <= TimeSpan.FromMinutes(2) && _races.Count > 0,
+                    socketConnected = _socketConnected, lastFrameUtc = _lastFrameUtc,
+                    lastDataUtc = _lastDataUtc, lastOffUtc = _lastOffUtc,
+                    races = _races.Count, outcomes = _outcomes.Count,
+                    freshPrices = _offers.Values.Count(o => o.Available && o.Quote is { } q &&
+                        now - q.ObservedAtUtc <= TimeSpan.FromMinutes(2)),
+                    offSignalsObserved = _offSignals, recoveries = _recoveries, lastError = _lastError };
+            }
+        }
+    }
+
+    internal static string? RecoveryReason(DateTime now, DateTime started, DateTime? lastFrame, int races)
+    {
+        if (now - started < TimeSpan.FromSeconds(90)) return null;
+        if (races == 0) return "BetAhoy supplied no race card within 90 seconds.";
+        if (lastFrame is null || now - lastFrame > TimeSpan.FromMinutes(2))
+            return "BetAhoy websocket has been silent for more than two minutes.";
+        return null;
+    }
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -24,30 +58,54 @@ internal sealed class BetAhoyFeed(IConfiguration configuration, ILogger<BetAhoyF
         {
             try
             {
+                var started = DateTime.UtcNow;
                 await using var browser = await playwright.Chromium.LaunchAsync(new() { Channel = "chrome", Headless = true });
                 var page = await browser.NewPageAsync();
                 var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 page.Close += (_, _) => disconnected.TrySetResult();
+                page.Crash += (_, _) => disconnected.TrySetResult();
+                browser.Disconnected += (_, _) => disconnected.TrySetResult();
                 page.WebSocket += (_, socket) =>
                 {
                     if (!Uri.TryCreate(socket.Url, UriKind.Absolute, out var url) ||
                         url.Scheme != "wss" || url.Host != "sportsapi.betahoy.co.uk") return;
-                    lock (_gate) { _races.Clear(); _outcomes.Clear(); _offers.Clear(); }
+                    lock (_gate) { _races.Clear(); _outcomes.Clear(); _offers.Clear(); _socketConnected = false; _lastFrameUtc = null; }
                     socket.FrameReceived += (_, frame) =>
                     {
-                        try { lock (_gate) Read(frame.Text); }
+                        try { ObserveFrame(frame.Text); }
                         catch (Exception ex) { logger.LogDebug(ex, "Ignored unreadable BetAhoy frame."); }
                     };
-                    socket.Close += (_, _) => disconnected.TrySetResult();
+                    socket.Close += (_, _) => { lock (_gate) _socketConnected = false; disconnected.TrySetResult(); };
                 };
                 await page.GotoAsync("https://www.betahoy.co.uk/sports/greyhounds-27/all-0/location",
-                    new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 20000 });
-                await Task.WhenAny(disconnected.Task, Task.Delay(TimeSpan.FromMinutes(30), ct));
+                    new() { WaitUntil = WaitUntilState.Commit, Timeout = 30000 });
+                while (!ct.IsCancellationRequested && !disconnected.Task.IsCompleted)
+                {
+                    string? reason;
+                    lock (_gate) reason = RecoveryReason(DateTime.UtcNow, started, _lastFrameUtc, _races.Count);
+                    if (reason is not null) throw new TimeoutException(reason);
+                    if (DateTime.UtcNow - started >= TimeSpan.FromMinutes(30)) break;
+                    await Task.WhenAny(disconnected.Task, Task.Delay(TimeSpan.FromSeconds(5), ct));
+                }
+                if (disconnected.Task.IsCompleted) throw new IOException("BetAhoy browser or websocket closed.");
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
-            { logger.LogWarning(ex, "BetAhoy browser disconnected."); }
-            finally { lock (_gate) { _races.Clear(); _outcomes.Clear(); _offers.Clear(); } }
+            {
+                lock (_gate) { _lastError = ex.Message; _recoveries++; }
+                logger.LogWarning(ex, "BetAhoy browser disconnected; retrying in ten seconds.");
+            }
+            finally { lock (_gate) { _socketConnected = false; _races.Clear(); _outcomes.Clear(); _offers.Clear(); } }
             await Task.Delay(TimeSpan.FromSeconds(10), ct);
+        }
+    }
+
+    internal void ObserveFrame(string? text)
+    {
+        lock (_gate)
+        {
+            _socketConnected = true;
+            _lastFrameUtc = DateTime.UtcNow;
+            Read(text);
         }
     }
 
@@ -57,6 +115,7 @@ internal sealed class BetAhoyFeed(IConfiguration configuration, ILogger<BetAhoyF
             !int.TryParse(frame[0]?.ToString(), out var code) || code is not (50 or 68)) return;
         var nodes = frame.Skip(code == 68 ? 4 : 3).SelectMany(Objects).ToArray();
         var now = DateTime.UtcNow;
+        if (nodes.Length > 0) { _lastDataUtc = now; _lastError = null; }
         foreach (var o in nodes.Where(o => Value(o, "_type") == "TOURNAMENT"))
         {
             if (Value(o, "sportId") != "27" || !long.TryParse(Value(o, "startTime"), out var ms)) continue;
@@ -83,6 +142,7 @@ internal sealed class BetAhoyFeed(IConfiguration configuration, ILogger<BetAhoyF
             if (type == "TOURNAMENT" && _races.TryGetValue(id, out var race) && Value(fields, "statusName") is { Length: > 0 } status)
             {
                 var off = race.Status == "Pending" && status == "In Progress" && Value(fields, "statusId") == "2" ? now : race.OffUtc;
+                if (off is not null && race.OffUtc is null) { _lastOffUtc = off; _offSignals++; }
                 _races[id] = race with { Status = status, OffUtc = off };
             }
             if (type == "BETTING_OFFER" && _offers.TryGetValue(id, out var offer))

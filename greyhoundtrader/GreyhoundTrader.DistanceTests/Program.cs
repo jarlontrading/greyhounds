@@ -5,6 +5,7 @@ using System.Text.Json;
 
 var assertions = 0;
 void Check(bool condition, string message) { assertions++; if (!condition) throw new Exception(message); }
+BetAhoyRecoveryTests.Run(Check);
 foreach (var active in new[] {0,1})
 {
     foreach(var eventName in new[]{"Monmore Meeting","Harlow Evening Meeting","Monmore Trap Challenge"})
