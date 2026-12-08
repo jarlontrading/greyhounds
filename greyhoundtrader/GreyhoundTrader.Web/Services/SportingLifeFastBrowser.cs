@@ -34,7 +34,7 @@ internal static class SportingLifeFastBrowser
             using var socket = new ClientWebSocket();
             await socket.ConnectAsync(new Uri(page.GetProperty("webSocketDebuggerUrl").GetString()!), deadline.Token);
             using var response = await CommandAsync(socket, 1, "Runtime.evaluate", new {
-                expression = "document.body?.innerText.includes('FAST RESULTS') ? document.documentElement.outerHTML : null",
+                expression = "document.body?.innerText.toUpperCase().includes('FAST RESULTS') ? document.documentElement.outerHTML : null",
                 returnByValue = true }, deadline.Token);
             string? html = null;
             if (response.RootElement.TryGetProperty("result", out var result) && result.TryGetProperty("result", out var value) &&

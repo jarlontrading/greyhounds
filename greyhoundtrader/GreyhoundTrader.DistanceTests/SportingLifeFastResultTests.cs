@@ -46,5 +46,22 @@ internal static class SportingLifeFastResultTests
             _ => Task.FromException<IReadOnlyList<ResultPage>>(new TimeoutException()),
             _ => Task.FromResult<IReadOnlyList<ResultPage>>([result])], _ => failures++, CancellationToken.None)) received.Add(page);
         check(failures == 1 && received.Count == 1, "One source timeout cannot cancel another source's result");
+        var gates = new ResultProcessingGate();
+        var first = await gates.EnterAsync(1, default);
+        var waiting = gates.EnterAsync(1, default);
+        check(!waiting.IsCompleted, "Independent result readers serialize settlement for the same race");
+        using var otherRace = await gates.EnterAsync(2, default).WaitAsync(TimeSpan.FromSeconds(2));
+        check(!waiting.IsCompleted, "Other races do not wait behind the same-race settlement gate");
+        first.Dispose();
+        check(RacingResultRepository.IgnoreLateFastResult(true, "https://www.sportinglife.com/greyhounds/fast-results", 3, 3),
+            "Late fast snapshots cannot replace an accepted final at the same depth");
+        check(!RacingResultRepository.IgnoreLateFastResult(true, "https://www.sportinglife.com/greyhounds/fast-results", 4, 3),
+            "A deeper fast snapshot can add missing placings");
+        check(!RacingResultRepository.IgnoreLateFastResult(true, "https://www.sportinglife.com/greyhounds/racecards/2026-12-08/sheffield/racecard/529166", 3, 3),
+            "Full final-result amendments remain eligible");
+        check(!RacingResultRepository.IgnoreLateFastResult(false, "https://www.sportinglife.com/greyhounds/fast-results", 3, 0),
+            "The first fast final remains eligible");
+        using var second = await waiting.WaitAsync(TimeSpan.FromSeconds(2));
+        first.Dispose();
     }
 }

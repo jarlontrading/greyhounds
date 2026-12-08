@@ -275,6 +275,11 @@ internal sealed class RacingResultRepository
         var storedResults=await LoadStoredRunnerResultsAsync(connection,transaction,resultPage.EventId,cancellationToken);
         var incomingDepth=positionedRunners.Max(x=>x.Position!.Value);
         var storedDepth=storedResults.Where(x=>x.Position is>0).Select(x=>x.Position!.Value).DefaultIfEmpty(0).Max();
+        if (IgnoreLateFastResult(StatusEquals(ev.Status,"3"), resultPage.SourceUrl, incomingDepth, storedDepth))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return null;
+        }
         if(incomingDepth<storedDepth)
         {
             _logger.LogInformation(
@@ -1252,6 +1257,10 @@ internal sealed class RacingResultRepository
             .Select(x=>NormalizeIdentifier(x.Identifier!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         return expected.SetEquals(actual);
     }
+    internal static bool IgnoreLateFastResult(bool alreadyFinal, string sourceUrl, int incomingDepth, int storedDepth) =>
+        alreadyFinal && incomingDepth <= storedDepth &&
+        sourceUrl.StartsWith("https://www.sportinglife.com/greyhounds/fast-results", StringComparison.OrdinalIgnoreCase);
+
     private static string? PlaceResult(int position,int places,int knownDepth,bool isFinal)=>
         position is>0&&position<=places?"1":isFinal||knownDepth>=places?"0":null;
     private static string? InsureResult(int position,int places,int knownDepth,bool isFinal)=>

@@ -557,9 +557,10 @@ internal sealed class RacingResultWorker(
     RaceAuditTrail audit,
     ILogger<RacingResultWorker> logger) : BackgroundService
 {
-    private readonly Dictionary<long, DateTime> _finalResultReplayDueUtc = new();
-    private readonly HashSet<long> _finalResultReplayCompleted = [];
-    private long _lastCycleStartedTicks, _lastCycleCompletedTicks, _lastPublishedTicks;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, DateTime> _finalResultReplayDueUtc = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, byte> _finalResultReplayCompleted = new();
+    private readonly ResultProcessingGate _settlementGate = new();
+    private long _lastCycleStartedTicks, _lastCycleCompletedTicks, _lastPublishedTicks, _lastFastScanTicks, _lastFastAttemptTicks;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, long> _overdue = new();
     private string? _lastCycleError;
     public object Status
@@ -570,6 +571,8 @@ internal sealed class RacingResultWorker(
             return new {
                 lastCycleStartedAtUtc = Utc(Interlocked.Read(ref _lastCycleStartedTicks)),
                 lastCycleCompletedAtUtc = Utc(Interlocked.Read(ref _lastCycleCompletedTicks)),
+                lastFastScanAtUtc = Utc(Interlocked.Read(ref _lastFastScanTicks)),
+                lastFastAttemptAtUtc = Utc(Interlocked.Read(ref _lastFastAttemptTicks)),
                 lastPublishedAtUtc = Utc(Interlocked.Read(ref _lastPublishedTicks)), overdueRaces = pending.Length,
                 oldestOverdueRaceUtc = pending.Length == 0 ? (DateTime?)null : DateTimeOffset.FromUnixTimeSeconds(pending.Min()).UtcDateTime,
                 lastError = _lastCycleError };
@@ -580,6 +583,86 @@ internal sealed class RacingResultWorker(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await Task.Delay(TimeSpan.FromSeconds(8), stoppingToken);
+        await Task.WhenAll(RunFastAsync(stoppingToken), RunOtherSourcesAsync(stoppingToken));
+    }
+
+    private async Task<bool> ProcessResultAsync(ResultPage result, IReadOnlyList<ResultCandidate> candidates, CancellationToken stoppingToken)
+    {
+        using var lease = await _settlementGate.EnterAsync(result.EventId, stoppingToken);
+        var candidate = candidates.FirstOrDefault(item => item.EventId == result.EventId);
+        var isBetsApi = result.SourceUrl.Contains("api.b365api.com", StringComparison.OrdinalIgnoreCase);
+        var isBetfred = result.SourceUrl.Contains("betfred.com", StringComparison.OrdinalIgnoreCase);
+        var isSportingLifeFast = result.SourceUrl.Contains("/greyhounds/fast-results", StringComparison.OrdinalIgnoreCase);
+        await audit.WriteAsync(result.IsFinal ? "final-result-received" : "fast-result-received",
+            result.EventId, result.SportId, candidate?.Meeting, candidate?.Name,
+            candidate?.StartTimeUnix ?? 0, isBetsApi ? "BETSAPI" : isBetfred ? "BETFRED" : "SPORTINGLIFE",
+            isBetsApi ? "bet365/result raw" : isBetfred ? "Winning Post event page" : isSportingLifeFast ? "dated final fast-result card" : result.IsFinal ? "full result page" : "fast results page",
+            isBetsApi
+                ? "Top-three trap placings returned by the dedicated BetsAPI result endpoint."
+                : isBetfred
+                ? "Betfred Winning Post returned the trap-number finishing order."
+                : "Result matched by exact race date, meeting, time and runner evidence.",
+            new
+            {
+                result.SourceUrl, result.ExpectedRunnerCount,
+                placings = result.Runners.Where(runner => runner.Position is > 0)
+                    .Select(runner => new { runner.Name, runner.Position, runner.Status, runner.Identifier })
+            }, stoppingToken);
+        if (result.IsFinal &&
+            !_finalResultReplayCompleted.ContainsKey(result.EventId) &&
+            !_finalResultReplayDueUtc.ContainsKey(result.EventId))
+            _finalResultReplayDueUtc[result.EventId] = DateTime.UtcNow.AddSeconds(60);
+        var settled = await repository.SettleAsync(result, stoppingToken);
+        if (settled is null) return false;
+        _overdue.TryRemove(result.EventId, out _);
+        await publisher.PublishAsync(settled, stoppingToken);
+        Interlocked.Exchange(ref _lastPublishedTicks, DateTime.UtcNow.Ticks);
+        if (result.SportId == 4 && candidate is not null)
+            await trapChallengePublisher.PublishMeetingAsync(
+                candidate.Meeting, candidate.StartTimeUnix, stoppingToken);
+        var resultKind=result.IsFinal?"final-result":"provisional-result";
+        var positionCount=result.Runners.Count(x=>x.Position is>0);
+        await activity.WriteAsync(resultKind,
+            $"{(result.IsFinal?"Final":"Fast")} result published with {positionCount} placings.",
+            result.SportId, result.EventId, settled.Event.Meeting, settled.Event.Name, stoppingToken);
+        await audit.WriteAsync(result.IsFinal ? "final-result-published" : "provisional-result-published",
+            result.EventId, result.SportId, settled.Event.Meeting, settled.Event.Name,
+            settled.Event.StartTimeUnix, "RACINGTRADER", "result settlement and RabbitMQ publishing",
+            "Result stored, markets settled and updated payloads sent.",
+            new { positionCount, result.SourceUrl }, stoppingToken);
+        logger.LogInformation(
+            "{ResultKind} result with {RunnerCount} placings settled and published for event {EventId}.",
+            result.IsFinal?"Final":"Provisional",positionCount,result.EventId);
+        return true;
+    }
+
+    private async Task RunFastAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            var cycle = System.Diagnostics.Stopwatch.StartNew();
+            Interlocked.Exchange(ref _lastFastAttemptTicks, DateTime.UtcNow.Ticks);
+            try
+            {
+                var candidates = await repository.GetCandidatesAsync(stoppingToken);
+                var results = await client.FindFastResultsAsync(candidates, stoppingToken);
+                Interlocked.Exchange(ref _lastFastScanTicks, DateTime.UtcNow.Ticks);
+                foreach (var result in results)
+                {
+                    try { await ProcessResultAsync(result, candidates, stoppingToken); }
+                    catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                    { logger.LogWarning(ex, "Fast result settlement failed for {EventId}; next scan will retry.", result.EventId); }
+                }
+            }
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            { logger.LogWarning(ex, "Sporting Life fast result scan failed; retrying."); }
+            var delay = TimeSpan.FromSeconds(5) - cycle.Elapsed;
+            await Task.Delay(delay > TimeSpan.Zero ? delay : TimeSpan.FromMilliseconds(100), stoppingToken);
+        }
+    }
+
+    private async Task RunOtherSourcesAsync(CancellationToken stoppingToken)
+    {
         while (!stoppingToken.IsCancellationRequested)
         {
             Interlocked.Exchange(ref _lastCycleStartedTicks, DateTime.UtcNow.Ticks);
@@ -594,7 +677,6 @@ internal sealed class RacingResultWorker(
                 // result sites or a failed page request. A later fuller result
                 // may add placings, but cannot replace a same-size book here.
                 var results = ResultSourceRace.ReadAsync([
-                    token => client.FindFastResultsAsync(candidates, token),
                     token => betfredResultClient.FindResultsAsync(candidates, token),
                     token => client.FindResultsAsync(candidates, token),
                     token => betsApiResultClient.FindResultsAsync(candidates, token)],
@@ -604,52 +686,11 @@ internal sealed class RacingResultWorker(
                 await foreach (var result in results)
                 {
                     if (bestPlacingCounts.TryGetValue(result.EventId, out var previousCount) && result.Runners.Count <= previousCount) continue;
-                    var candidate = candidates.FirstOrDefault(item => item.EventId == result.EventId);
-                    var isBetsApi = result.SourceUrl.Contains("api.b365api.com", StringComparison.OrdinalIgnoreCase);
-                    var isBetfred = result.SourceUrl.Contains("betfred.com", StringComparison.OrdinalIgnoreCase);
-                    var isSportingLifeFast = result.SourceUrl.Contains("/greyhounds/fast-results", StringComparison.OrdinalIgnoreCase);
-                    await audit.WriteAsync(result.IsFinal ? "final-result-received" : "fast-result-received",
-                        result.EventId, result.SportId, candidate?.Meeting, candidate?.Name,
-                        candidate?.StartTimeUnix ?? 0, isBetsApi ? "BETSAPI" : isBetfred ? "BETFRED" : "SPORTINGLIFE",
-                        isBetsApi ? "bet365/result raw" : isBetfred ? "Winning Post event page" : isSportingLifeFast ? "dated final fast-result card" : result.IsFinal ? "full result page" : "fast results page",
-                        isBetsApi
-                            ? "Top-three trap placings returned by the dedicated BetsAPI result endpoint."
-                            : isBetfred
-                            ? "Betfred Winning Post returned the trap-number finishing order."
-                            : "Result matched by exact race date, meeting, time and runner evidence.",
-                        new
-                        {
-                            result.SourceUrl, result.ExpectedRunnerCount,
-                            placings = result.Runners.Where(runner => runner.Position is > 0)
-                                .Select(runner => new { runner.Name, runner.Position, runner.Status, runner.Identifier })
-                        }, stoppingToken);
-                    if (result.IsFinal &&
-                        !_finalResultReplayCompleted.Contains(result.EventId) &&
-                        !_finalResultReplayDueUtc.ContainsKey(result.EventId))
-                        _finalResultReplayDueUtc[result.EventId] = DateTime.UtcNow.AddSeconds(60);
-                    var settled = await repository.SettleAsync(result, stoppingToken);
-                    if (settled is null) continue;
-                    settledEventIds.Add(result.EventId);
-                    bestPlacingCounts[result.EventId] = result.Runners.Count;
-                    _overdue.TryRemove(result.EventId, out _);
-                    if (result.SportId == 4 && candidate is not null)
-                        await trapChallengePublisher.PublishMeetingAsync(
-                            candidate.Meeting, candidate.StartTimeUnix, stoppingToken);
-                    await publisher.PublishAsync(settled, stoppingToken);
-                    Interlocked.Exchange(ref _lastPublishedTicks, DateTime.UtcNow.Ticks);
-                    var resultKind=result.IsFinal?"final-result":"provisional-result";
-                    var positionCount=result.Runners.Count(x=>x.Position is>0);
-                    await activity.WriteAsync(resultKind,
-                        $"{(result.IsFinal?"Final":"Fast")} result published with {positionCount} placings.",
-                        result.SportId, result.EventId, settled.Event.Meeting, settled.Event.Name, stoppingToken);
-                    await audit.WriteAsync(result.IsFinal ? "final-result-published" : "provisional-result-published",
-                        result.EventId, result.SportId, settled.Event.Meeting, settled.Event.Name,
-                        settled.Event.StartTimeUnix, "RACINGTRADER", "result settlement and RabbitMQ publishing",
-                        "Result stored, markets settled and updated payloads sent.",
-                        new { positionCount, result.SourceUrl }, stoppingToken);
-                    logger.LogInformation(
-                        "{ResultKind} result with {RunnerCount} placings settled and published for event {EventId}.",
-                        result.IsFinal?"Final":"Provisional",positionCount,result.EventId);
+                    if (await ProcessResultAsync(result, candidates, stoppingToken))
+                    {
+                        settledEventIds.Add(result.EventId);
+                        bestPlacingCounts[result.EventId] = result.Runners.Count;
+                    }
                 }
                 // Forecast pairs can be added or rebuilt after the ordinary race
                 // result transaction. Once a confirmed first and second are stored,
@@ -657,6 +698,7 @@ internal sealed class RacingResultWorker(
                 // relying on the manual repair endpoint.
                 foreach (var eventId in await repository.GetRecentForecastRepairEventIdsAsync(stoppingToken))
                 {
+                    using var lease = await _settlementGate.EnterAsync(eventId, stoppingToken);
                     var forecastSnapshot = await repository.RepairForecastsAsync(eventId, stoppingToken);
                     if (forecastSnapshot is null) continue;
                     await publisher.PublishAsync(forecastSnapshot, stoppingToken);
@@ -678,6 +720,7 @@ internal sealed class RacingResultWorker(
                 {
                     try
                     {
+                        using var lease = await _settlementGate.EnterAsync(eventId, stoppingToken);
                         var replaySnapshot = await repository.BuildStoredResultSnapshotAsync(eventId, stoppingToken);
                         if (replaySnapshot is null)
                         {
@@ -685,13 +728,13 @@ internal sealed class RacingResultWorker(
                             // it never received an OFF signal). Remove this due
                             // entry; a later confirmed result observation can
                             // schedule a fresh replay if stored state then exists.
-                            _finalResultReplayDueUtc.Remove(eventId);
+                            _finalResultReplayDueUtc.TryRemove(eventId, out _);
                             continue;
                         }
 
                         await publisher.PublishAsync(replaySnapshot, stoppingToken);
-                        _finalResultReplayDueUtc.Remove(eventId);
-                        _finalResultReplayCompleted.Add(eventId);
+                        _finalResultReplayDueUtc.TryRemove(eventId, out _);
+                        _finalResultReplayCompleted.TryAdd(eventId, 0);
                         await activity.WriteAsync("final-result-replayed",
                             "Complete stored result replayed 60 seconds after confirmation.",
                             replaySnapshot.Event.SportId, eventId, replaySnapshot.Event.Meeting,
@@ -720,6 +763,7 @@ internal sealed class RacingResultWorker(
                 var staleCutoff = DateTimeOffset.UtcNow.AddHours(-24).ToUnixTimeSeconds();
                 foreach (var candidate in candidates.Where(x => x.StartTimeUnix <= staleCutoff && !settledEventIds.Contains(x.EventId)))
                 {
+                    using var lease = await _settlementGate.EnterAsync(candidate.EventId, stoppingToken);
                     var closed = await repository.CloseUnresultedAsync(candidate.EventId, stoppingToken);
                     if (closed is null) continue;
                     await publisher.PublishAsync(closed, stoppingToken);
