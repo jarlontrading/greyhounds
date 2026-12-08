@@ -6,7 +6,7 @@ using AngleSharp.Html.Parser;
 
 namespace RacingTrader.Web.Services;
 
-internal sealed record ResultCandidate(long EventId, int SportId, string Meeting, string Name, long StartTimeUnix);
+internal sealed record ResultCandidate(long EventId, int SportId, string Meeting, string Name, long StartTimeUnix, bool AwaitingResult = true);
 internal sealed record ResultRunner(string Name, int? Position, string Status, string? Identifier, string? FinishDistance = null);
 internal sealed record ResultPage(
     long EventId,
@@ -29,6 +29,58 @@ internal sealed class RacingResultClient(
     private const string DogResultsUrl = "https://www.sportinglife.com/greyhounds/results";
     private readonly HtmlParser _parser = new();
 
+    public async Task<IReadOnlyList<ResultPage>> FindFastResultsAsync(IReadOnlyList<ResultCandidate> candidates, CancellationToken ct)
+    {
+        if (candidates.All(candidate => candidate.SportId != 4)) return [];
+        var html = await SportingLifeFastBrowser.ReadAsync(ct);
+        if (html is null)
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(8));
+            html = await httpClient.GetStringAsync(DogFastUrl, timeout.Token);
+        }
+        return ParseDogFastResults(html, candidates);
+    }
+
+    internal static IReadOnlyList<ResultPage> ParseDogFastResults(string html, IReadOnlyList<ResultCandidate> candidates)
+    {
+        var document = new HtmlParser().ParseDocument(html);
+        var output = new List<ResultPage>();
+        foreach (var card in document.QuerySelectorAll("div[class*='FastResultWrapper']"))
+        {
+            var time = Clean(card.QuerySelector(".time-short")?.TextContent);
+            var header = Clean(card.QuerySelector("[data-testid='header-time-course-text'], [class*='HeaderTimeCourseText']")?.TextContent);
+            if (!header.StartsWith(time + " ", StringComparison.Ordinal) || time.Length != 5) continue;
+            var course = header[(time.Length + 1)..];
+            var link = card.QuerySelector("a[href*='/greyhounds/racecards/']");
+            if (!string.Equals(Clean(link?.TextContent), "Final Result", StringComparison.OrdinalIgnoreCase)) continue;
+            var href = link?.GetAttribute("href") ?? "";
+            var matches = candidates.Where(candidate => candidate.SportId == 4 &&
+                RacingEventNames.MeetingKey(candidate.Meeting) == RacingEventNames.MeetingKey(course) &&
+                DateTimeOffset.FromUnixTimeSeconds(candidate.StartTimeUnix).ToLocalTime().ToString("HH:mm") == time &&
+                href.StartsWith("/greyhounds/racecards/" + DateTimeOffset.FromUnixTimeSeconds(candidate.StartTimeUnix)
+                    .ToLocalTime().ToString("yyyy-MM-dd") + "/", StringComparison.Ordinal)).ToList();
+            if (matches.Count != 1) continue;
+            var runners = new List<ResultRunner>();
+            foreach (var row in card.QuerySelectorAll("div[class*='RideRow']"))
+            {
+                var positionText = Clean(row.QuerySelector("[class*='RidePosition']")?.TextContent);
+                var positionMatch = Regex.Match(positionText, @"^(?<position>[1-3])(?:st|nd|rd)?(?:\s+DH)?$", RegexOptions.IgnoreCase);
+                var name = Clean(row.QuerySelector("[class*='RideGreyhoundName']")?.TextContent);
+                var trapMatch = Regex.Match(row.QuerySelector("img[src*='/greyhound-traps/']")?.GetAttribute("src") ?? "",
+                    @"/greyhound-traps/(?<trap>[1-6])\.png(?:\?|$)");
+                if (!positionMatch.Success || !trapMatch.Success || name.Length == 0) { runners.Clear(); break; }
+                runners.Add(new(name, int.Parse(positionMatch.Groups["position"].Value), "Finished", trapMatch.Groups["trap"].Value));
+            }
+            if (runners.Count < 3 || runners.Select(r => r.Identifier).Distinct().Count() != runners.Count ||
+                runners.Select(r => BetfairMarketMatcher.NormalizeRunner(r.Name)).Distinct().Count() != runners.Count ||
+                !Enumerable.Range(1, 3).All(place => runners.Count(r => r.Position <= place) >= place)) continue;
+            output.Add(new(matches[0].EventId, 4, DogFastUrl + "#" + href.Split('/').Last(), runners, null, true));
+        }
+        // Duplicated/ambiguous cards must not select an arbitrary result.
+        return output.GroupBy(result => result.EventId).Where(group => group.Count() == 1).Select(group => group.Single()).ToList();
+    }
+
     public async Task<IReadOnlyList<ResultPage>> FindResultsAsync(IReadOnlyList<ResultCandidate> candidates, CancellationToken cancellationToken)
     {
         var output = new Dictionary<long, ResultPage>();
@@ -36,7 +88,7 @@ internal sealed class RacingResultClient(
         {
             var indexUrls = sportGroup.Key == 2
                 ? new List<string> { HorseFastUrl, HorseResultsUrl }
-                : new List<string> { DogFastUrl, DogRacecardsUrl, DogResultsUrl };
+                : new List<string> { DogRacecardsUrl, DogResultsUrl };
             if (sportGroup.Key == 4)
             {
                 // The undated greyhound indexes roll over at midnight. Include
@@ -507,39 +559,59 @@ internal sealed class RacingResultWorker(
 {
     private readonly Dictionary<long, DateTime> _finalResultReplayDueUtc = new();
     private readonly HashSet<long> _finalResultReplayCompleted = [];
+    private long _lastCycleStartedTicks, _lastCycleCompletedTicks, _lastPublishedTicks;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, long> _overdue = new();
+    private string? _lastCycleError;
+    public object Status
+    {
+        get
+        {
+            var pending = _overdue.Values.ToArray();
+            return new {
+                lastCycleStartedAtUtc = Utc(Interlocked.Read(ref _lastCycleStartedTicks)),
+                lastCycleCompletedAtUtc = Utc(Interlocked.Read(ref _lastCycleCompletedTicks)),
+                lastPublishedAtUtc = Utc(Interlocked.Read(ref _lastPublishedTicks)), overdueRaces = pending.Length,
+                oldestOverdueRaceUtc = pending.Length == 0 ? (DateTime?)null : DateTimeOffset.FromUnixTimeSeconds(pending.Min()).UtcDateTime,
+                lastError = _lastCycleError };
+        }
+    }
+    private static DateTime? Utc(long ticks) => ticks == 0 ? null : new DateTime(ticks, DateTimeKind.Utc);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await Task.Delay(TimeSpan.FromSeconds(8), stoppingToken);
         while (!stoppingToken.IsCancellationRequested)
         {
+            Interlocked.Exchange(ref _lastCycleStartedTicks, DateTime.UtcNow.Ticks);
             try
             {
                 var candidates = await repository.GetCandidatesAsync(stoppingToken);
-                // Betfred's Winning Post can be populated before the external
-                // results sites. Poll it first so a complete top-three result is
-                // published as soon as Betfred marks resultsEntered.
-                var betfredResults = await betfredResultClient.FindResultsAsync(candidates, stoppingToken);
-                var betfredEventIds = betfredResults.Where(x => x.IsFinal).Select(x => x.EventId).ToHashSet();
-                var sportingLifeResults = await client.FindResultsAsync(
-                    candidates.Where(x => !betfredEventIds.Contains(x.EventId)).ToList(), stoppingToken);
-                // BetsAPI is polled every 30 seconds only for races still absent
-                // from Betfred and Sporting Life in this cycle.
-                var sportingLifeEventIds = sportingLifeResults.Where(x => x.IsFinal).Select(x => x.EventId).ToHashSet();
-                var betsApiResults = await betsApiResultClient.FindResultsAsync(
-                    candidates.Where(x => !betfredEventIds.Contains(x.EventId) &&
-                                          !sportingLifeEventIds.Contains(x.EventId)).ToList(), stoppingToken);
-                var results = betfredResults.Concat(sportingLifeResults).Concat(betsApiResults).ToList();
+                var overdue = candidates.Where(candidate => candidate.AwaitingResult &&
+                    candidate.StartTimeUnix < DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds()).ToList();
+                foreach (var old in _overdue.Keys.Where(id => overdue.All(candidate => candidate.EventId != id))) _overdue.TryRemove(old, out _);
+                foreach (var candidate in overdue) _overdue[candidate.EventId] = candidate.StartTimeUnix;
+                // Publish the first validated source without waiting for slower
+                // result sites or a failed page request. A later fuller result
+                // may add placings, but cannot replace a same-size book here.
+                var results = ResultSourceRace.ReadAsync([
+                    token => client.FindFastResultsAsync(candidates, token),
+                    token => betfredResultClient.FindResultsAsync(candidates, token),
+                    token => client.FindResultsAsync(candidates, token),
+                    token => betsApiResultClient.FindResultsAsync(candidates, token)],
+                    ex => logger.LogWarning("Independent result source unavailable: {ErrorType}.", ex.GetType().Name), stoppingToken);
                 var settledEventIds = new HashSet<long>();
-                foreach (var result in results)
+                var bestPlacingCounts = new Dictionary<long, int>();
+                await foreach (var result in results)
                 {
+                    if (bestPlacingCounts.TryGetValue(result.EventId, out var previousCount) && result.Runners.Count <= previousCount) continue;
                     var candidate = candidates.FirstOrDefault(item => item.EventId == result.EventId);
                     var isBetsApi = result.SourceUrl.Contains("api.b365api.com", StringComparison.OrdinalIgnoreCase);
                     var isBetfred = result.SourceUrl.Contains("betfred.com", StringComparison.OrdinalIgnoreCase);
+                    var isSportingLifeFast = result.SourceUrl.Contains("/greyhounds/fast-results", StringComparison.OrdinalIgnoreCase);
                     await audit.WriteAsync(result.IsFinal ? "final-result-received" : "fast-result-received",
                         result.EventId, result.SportId, candidate?.Meeting, candidate?.Name,
                         candidate?.StartTimeUnix ?? 0, isBetsApi ? "BETSAPI" : isBetfred ? "BETFRED" : "SPORTINGLIFE",
-                        isBetsApi ? "bet365/result raw" : isBetfred ? "Winning Post event page" : result.IsFinal ? "full result page" : "fast results page",
+                        isBetsApi ? "bet365/result raw" : isBetfred ? "Winning Post event page" : isSportingLifeFast ? "dated final fast-result card" : result.IsFinal ? "full result page" : "fast results page",
                         isBetsApi
                             ? "Top-three trap placings returned by the dedicated BetsAPI result endpoint."
                             : isBetfred
@@ -558,10 +630,13 @@ internal sealed class RacingResultWorker(
                     var settled = await repository.SettleAsync(result, stoppingToken);
                     if (settled is null) continue;
                     settledEventIds.Add(result.EventId);
+                    bestPlacingCounts[result.EventId] = result.Runners.Count;
+                    _overdue.TryRemove(result.EventId, out _);
                     if (result.SportId == 4 && candidate is not null)
                         await trapChallengePublisher.PublishMeetingAsync(
                             candidate.Meeting, candidate.StartTimeUnix, stoppingToken);
                     await publisher.PublishAsync(settled, stoppingToken);
+                    Interlocked.Exchange(ref _lastPublishedTicks, DateTime.UtcNow.Ticks);
                     var resultKind=result.IsFinal?"final-result":"provisional-result";
                     var positionCount=result.Runners.Count(x=>x.Position is>0);
                     await activity.WriteAsync(resultKind,
@@ -657,15 +732,19 @@ internal sealed class RacingResultWorker(
                         candidate.SportId, candidate.EventId, candidate.Meeting, candidate.Name, stoppingToken);
                     logger.LogWarning("Closed stale event {EventId} without a result after the result lookup found no trustworthy final.", candidate.EventId);
                 }
+                _lastCycleError = null;
+                Interlocked.Exchange(ref _lastCycleCompletedTicks, DateTime.UtcNow.Ticks);
             }
             catch (OperationCanceledException ex) when (!stoppingToken.IsCancellationRequested)
             {
+                _lastCycleError = ex.GetType().Name;
                 // HttpClient represents its own request timeout as a cancelled task.
                 // It is a failed polling cycle, not a request to stop the host.
                 logger.LogWarning(ex, "Hosted result cycle timed out; it will retry.");
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                _lastCycleError = ex.GetType().Name;
                 logger.LogError(ex, "Hosted result cycle failed.");
             }
             await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken);

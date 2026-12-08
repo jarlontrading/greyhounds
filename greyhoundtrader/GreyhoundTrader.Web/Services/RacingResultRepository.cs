@@ -29,7 +29,7 @@ internal sealed class RacingResultRepository
     public async Task<IReadOnlyList<ResultCandidate>> GetCandidatesAsync(CancellationToken cancellationToken, bool allToday = false)
     {
         const string sql="""
-            SELECT e.event_id,e.sport_id,e.meeting,e.ev_name,e.start_time_unix FROM spuno_events e
+            SELECT e.event_id,e.sport_id,e.meeting,e.ev_name,e.start_time_unix,COALESCE(NULLIF(e.status,''),'0') FROM spuno_events e
             WHERE e.sport_id=4
               AND (@allToday=0 OR e.start_time_unix>=@todayStart)
               AND (
@@ -66,7 +66,7 @@ internal sealed class RacingResultRepository
         command.Parameters.AddWithValue("@allToday",allToday);
         command.Parameters.AddWithValue("@todayStart",new DateTimeOffset(DateTime.Today).ToUnixTimeSeconds());
         await using var reader=await command.ExecuteReaderAsync(cancellationToken);
-        while(await reader.ReadAsync(cancellationToken)) output.Add(new(reader.GetInt64(0),reader.GetInt32(1),reader.GetString(2),reader.GetString(3),reader.GetInt64(4)));
+        while(await reader.ReadAsync(cancellationToken)) output.Add(new(reader.GetInt64(0),reader.GetInt32(1),reader.GetString(2),reader.GetString(3),reader.GetInt64(4),reader.GetString(5)=="2"));
         return output;
     }
 

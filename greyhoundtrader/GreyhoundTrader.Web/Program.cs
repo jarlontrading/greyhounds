@@ -395,6 +395,7 @@ app.MapGet("/api/feed-last-updates", async (RacingActivityLog activity, Cancella
 app.MapGet("/api/feed-diagnostics", (RacingFeedDiagnostics diagnostics) =>
     Results.Ok(diagnostics.Snapshot()));
 app.MapGet("/api/betahoy/status", (BetAhoyFeed feed) => Results.Ok(feed.Status));
+app.MapGet("/api/results/status", (RacingResultWorker worker) => Results.Ok(worker.Status));
 app.MapGet("/api/missing-betsapi-events", async (RacingActivityLog activity, CancellationToken ct) =>
     Results.Ok(await activity.GetMissingBetsApiEventsAsync(ct)));
 app.MapGet("/api/provider-link-issues", async (CanonicalEventService canonical, CancellationToken ct) =>
