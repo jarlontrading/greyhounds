@@ -39,5 +39,23 @@ internal static class BetAhoyRecoveryTests
             "Health endpoint records the actual observed OFF");
         check(!feed.TryGetOff(race with { StartTimeUnix = start + 60 }, out _),
             "OFF matching remains restricted to the exact race time");
+        var pricingConfig = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?> {
+            ["BetAhoy:Enabled"] = "true", ["BetAhoy:UseFallbackPrices"] = "true" }).Build();
+        using var pricing = new BetAhoyFeed(pricingConfig, NullLogger<BetAhoyFeed>.Instance);
+        var f = GreyhoundShowMarketTests.Make(source: "BETSAPI");
+        var time = DateTimeOffset.FromUnixTimeSeconds(f.Race.StartTimeUnix).ToString("HH:mm");
+        var nodes = new List<object> { new { _type="TOURNAMENT", sportId="27", id="show", name=$"{time} Test",
+            startTime=f.Race.StartTimeUnix*1000, statusName="Pending" } };
+        for (var i=1;i<=6;i++) {
+            nodes.Add(new { _type="OUTCOME", typeName="Race Winner", eventId="show", id=$"dog{i}", paramParticipantName1=$"Dog {i}" });
+            nodes.Add(new { _type="BETTING_OFFER", id=$"offer{i}", outcomeId=$"dog{i}", isAvailable=true, odds=6 });
+        }
+        pricing.ObserveFrame(JsonSerializer.Serialize(new object[] {50,1,2,nodes}));
+        check(pricing.ApplyFallback(f.Race,f.Feed).All(r=>r.PricingSource=="BETSAPI"), "Advisory fallback retains prior default behaviour");
+        check(pricing.ApplyFallback(f.Race,f.Feed,true).All(r=>r.PricingSource=="BETAHOY"), "Complete live BetAhoy show takes over pre-show BetsAPI prices");
+        var bf=f.Feed.Select(r=>r with { PricingSource="BETFRED" }).ToList();
+        check(pricing.ApplyFallback(f.Race,bf,true).All(r=>r.PricingSource=="BETFRED"), "Complete Betfred show retains priority");
+        pricing.ObserveFrame("[68,1,2,3,{\"entityType\":\"BETTING_OFFER\",\"changeType\":\"DELETE\",\"id\":\"offer6\"}]");
+        check(pricing.ApplyFallback(f.Race,f.Feed,true).All(r=>r.PricingSource=="BETSAPI"), "Partial BetAhoy show cannot replace the field");
     }
 }

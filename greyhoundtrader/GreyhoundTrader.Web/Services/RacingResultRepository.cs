@@ -29,7 +29,11 @@ internal sealed class RacingResultRepository
     public async Task<IReadOnlyList<ResultCandidate>> GetCandidatesAsync(CancellationToken cancellationToken, bool allToday = false)
     {
         const string sql="""
-            SELECT e.event_id,e.sport_id,e.meeting,e.ev_name,e.start_time_unix,COALESCE(NULLIF(e.status,''),'0') FROM spuno_events e
+            SELECT e.event_id,e.sport_id,e.meeting,e.ev_name,e.start_time_unix,COALESCE(NULLIF(e.status,''),'0'),
+              EXISTS(SELECT 1 FROM spuno_selections p JOIN web_match_bet_pairs mp
+                ON mp.event_id=p.event_id AND p.market_id=mp.event_id*10000+mp.market_suffix
+                WHERE p.event_id=e.event_id AND mp.enabled=1 AND p.result_text IS NULL) AS pending_match
+            FROM spuno_events e
             WHERE e.sport_id=4
               AND (@allToday=0 OR e.start_time_unix>=@todayStart)
               AND (
@@ -45,6 +49,9 @@ internal sealed class RacingResultRepository
               AND (
                     (@allToday=1 AND e.start_time_unix>=@todayStart)
                     OR COALESCE(NULLIF(e.status,''),'0') NOT IN('3','resulted','post game')
+                    OR EXISTS(SELECT 1 FROM spuno_selections p JOIN web_match_bet_pairs mp
+                         ON mp.event_id=p.event_id AND p.market_id=mp.event_id*10000+mp.market_suffix
+                         WHERE p.event_id=e.event_id AND mp.enabled=1 AND p.result_text IS NULL)
                     OR (EXISTS (SELECT 1 FROM spuno_markets m WHERE m.event_id=e.event_id AND MOD(m.market_id,10000) IN (9008,9011))
                         AND NOT EXISTS (SELECT 1 FROM web_runner_results rr WHERE rr.event_id=e.event_id AND rr.finishing_position=4))
                     OR (
@@ -56,6 +63,7 @@ internal sealed class RacingResultRepository
                        )
                   )
             ORDER BY
+              pending_match DESC,
               CASE WHEN COALESCE(NULLIF(e.status,''),'0') IN('3','resulted','post game') THEN 1 ELSE 0 END,
               e.start_time_unix DESC
             LIMIT 120;
@@ -66,7 +74,7 @@ internal sealed class RacingResultRepository
         command.Parameters.AddWithValue("@allToday",allToday);
         command.Parameters.AddWithValue("@todayStart",new DateTimeOffset(DateTime.Today).ToUnixTimeSeconds());
         await using var reader=await command.ExecuteReaderAsync(cancellationToken);
-        while(await reader.ReadAsync(cancellationToken)) output.Add(new(reader.GetInt64(0),reader.GetInt32(1),reader.GetString(2),reader.GetString(3),reader.GetInt64(4),reader.GetString(5)=="2"));
+        while(await reader.ReadAsync(cancellationToken)) output.Add(new(reader.GetInt64(0),reader.GetInt32(1),reader.GetString(2),reader.GetString(3),reader.GetInt64(4),reader.GetString(5)=="2"||reader.GetBoolean(6)));
         return output;
     }
 
@@ -347,7 +355,12 @@ internal sealed class RacingResultRepository
                 settledMarkets.Add(list);
                 continue;
             }
-            PricingRunner? withoutWinner=suffix is>=9200 and<=9299?list.Where(x=>!x.Scratch&&Position(x,positions)>0).OrderBy(x=>Position(x,positions)).FirstOrDefault():null;
+            if(suffix is>=9200 and<=9299)
+            {
+                if(!SettleWithout(list,positions,resultPage.IsFinal))continue;
+                settledMarkets.Add(list);
+                continue;
+            }
             foreach(var selection in list)
             {
                 selection.Active=false;selection.Display=false;
@@ -359,7 +372,6 @@ internal sealed class RacingResultRepository
                     9002=>PlaceResult(position,2,knownDepth,resultPage.IsFinal),
                     9004=>PlaceResult(position,3,knownDepth,resultPage.IsFinal),
                     9011=>PlaceResult(position,4,knownDepth,resultPage.IsFinal),
-                    >=9200 and<=9299=>ReferenceEquals(selection,withoutWinner)?"1":"0",
                     9006=>InsureResult(position,2,knownDepth,resultPage.IsFinal),
                     9007=>InsureResult(position,3,knownDepth,resultPage.IsFinal),
                     9008=>InsureResult(position,4,knownDepth,resultPage.IsFinal),
@@ -413,6 +425,18 @@ internal sealed class RacingResultRepository
                 if(!IsResultMarket(Suffix(market.Key))||settledMarketIds.Contains(market.Key))continue;
                 var unsettled=market.ToList();
                 if(unsettled.All(x=>x.Result is not null))continue;
+                if (DeferMatchForFullOrder(Suffix(market.Key), unsettled, positions, resultPage))
+                {
+                    foreach (var selection in unsettled)
+                    {
+                        selection.Active=false; selection.Display=false;
+                    }
+                    await using var suspend = new MySqlCommand("UPDATE spuno_selections SET active=0,display=0 WHERE event_id=@event AND market_id=@market;",connection,transaction);
+                    suspend.Parameters.AddWithValue("@event", resultPage.EventId); suspend.Parameters.AddWithValue("@market", market.Key);
+                    await suspend.ExecuteNonQueryAsync(cancellationToken);
+                    settledMarkets.Add(unsettled);
+                    continue;
+                }
                 _logger.LogError(
                     "Voiding unsettleable market {MarketId} ({MarketName}) on the final result for event {EventId}; the result did not carry enough placings to settle it. Source={SourceUrl}",
                     market.Key,unsettled[0].MarketName??MarketName(market.Key,"Market"),
@@ -957,11 +981,30 @@ internal sealed class RacingResultRepository
         }
     }
 
-    private static bool SettleMatch(List<PricingRunner> list,Dictionary<string,int> p)
+    internal static bool DeferMatchForFullOrder(int suffix, IReadOnlyList<PricingRunner> list,
+        Dictionary<string,int> positions, ResultPage page) =>
+        suffix is >=9100 and <=9199 && page.ExpectedRunnerCount is null && list.Count==2 &&
+        list.All(r=>!r.Scratch&&MeetingCancellationPolicy.Unsettled(r.Result)&&Position(r,positions)==0);
+
+    internal static bool SettleWithout(List<PricingRunner> list, Dictionary<string,int> positions, bool isFinal)
+    {
+        var winner=list.Where(r=>!r.Scratch&&Position(r,positions)>0).OrderBy(r=>Position(r,positions)).FirstOrDefault();
+        if(winner is null&&!isFinal)return false;
+        var voided=winner is null||list.All(r=>r.Result==RacingResultCodes.Void);
+        foreach(var selection in list)
+        {
+            selection.Active=false;selection.Display=false;
+            selection.Result=voided||selection.Scratch?RacingResultCodes.Void:Position(selection,positions)==Position(winner!,positions)?"1":"0";
+        }
+        return true;
+    }
+
+    internal static bool SettleMatch(List<PricingRunner> list,Dictionary<string,int> p)
     {
         var ordered=list.Where(x=>Position(x,p)>0).OrderBy(x=>Position(x,p)).ToList();
-        if(ordered.Count==0)return false;
-        var voided=list.Count!=2||list.Any(x=>x.Scratch);
+        var voided=list.Count!=2||list.Any(x=>x.Scratch)||list.All(x=>x.Result==RacingResultCodes.Void)||
+            ordered.Count==2&&Position(ordered[0],p)==Position(ordered[1],p);
+        if(ordered.Count==0&&!voided)return false;
         foreach(var s in list)
         {
             s.Active=false;
@@ -970,7 +1013,7 @@ internal sealed class RacingResultRepository
         }
         return true;
     }
-    private static bool SettleForecast(
+    internal static bool SettleForecast(
         List<PricingRunner> list,
         IReadOnlyList<ResultRunner> runners,
         IReadOnlyList<PricingRunner> allSelections,
@@ -981,7 +1024,7 @@ internal sealed class RacingResultRepository
         list=list.OrderBy(x=>x.SelectionId).ToList();
         var runnerA=list.Count>0?ResolveForecastRunner(list[0],allSelections):null;
         var runnerB=list.Count>1?ResolveForecastRunner(list[1],allSelections):null;
-        var voided=!hasOrder||list.Count!=3||runnerA is null||runnerB is null||
+        var voided=list.All(x=>x.Result==RacingResultCodes.Void)||!hasOrder||list.Count!=3||runnerA is null||runnerB is null||
                    runnerA?.Scratch==true||runnerB?.Scratch==true;
         var aThenB=!voided&&Matches(runnerA!,first)&&Matches(runnerB!,second);
         var bThenA=!voided&&Matches(runnerB!,first)&&Matches(runnerA!,second);

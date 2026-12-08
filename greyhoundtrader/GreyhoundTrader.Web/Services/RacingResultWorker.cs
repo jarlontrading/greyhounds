@@ -81,7 +81,8 @@ internal sealed class RacingResultClient(
         return output.GroupBy(result => result.EventId).Where(group => group.Count() == 1).Select(group => group.Single()).ToList();
     }
 
-    public async Task<IReadOnlyList<ResultPage>> FindResultsAsync(IReadOnlyList<ResultCandidate> candidates, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<ResultPage>> FindResultsAsync(IReadOnlyList<ResultCandidate> candidates, CancellationToken cancellationToken,
+        Func<ResultPage, CancellationToken, Task>? onResult = null)
     {
         var output = new Dictionary<long, ResultPage>();
         foreach (var sportGroup in candidates.GroupBy(x => x.SportId))
@@ -101,6 +102,19 @@ internal sealed class RacingResultClient(
                     .Select(date => $"{DogResultsUrl}/{date}"));
             }
             var links = new List<IElement>();
+            if (sportGroup.Key == 4)
+            {
+                var fastHtml = await SportingLifeFastBrowser.ReadAsync(cancellationToken);
+                if (fastHtml is not null)
+                {
+                    var fastDocument = await new HtmlParser().ParseDocumentAsync(fastHtml, cancellationToken);
+                    links.AddRange(fastDocument.QuerySelectorAll("a[href*='/greyhounds/racecards/']")
+                        .Where(link => link.GetAttribute("href")?.Contains("/racecard/", StringComparison.Ordinal) == true));
+                    // The dated fast-card links provide exact current result URLs
+                    // without waiting on the inaccessible full-result indexes.
+                    if (links.Count > 0) indexUrls.Clear();
+                }
+            }
             foreach (var indexUrl in indexUrls)
             {
                 try
@@ -151,6 +165,7 @@ internal sealed class RacingResultClient(
                             : await ParseDogAsync(candidate, sourceUrl, cancellationToken);
                         if (result.Runners.Count == 0) continue;
                         AddBestResult(output, result);
+                        if (onResult is not null) await onResult(result, cancellationToken);
                         break;
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
@@ -292,6 +307,11 @@ internal sealed class RacingResultClient(
     private async Task<ResultPage> ParseDogAsync(ResultCandidate candidate, string url, CancellationToken cancellationToken)
     {
         var document = await GetDocumentAsync(url, cancellationToken);
+        return ParseDogDocument(candidate, url, document);
+    }
+
+    internal ResultPage ParseDogDocument(ResultCandidate candidate, string url, IDocument document)
+    {
         var bodyText = Clean(document.Body?.TextContent);
         // Sporting Life occasionally emits a greyhound URL whose date segment is
         // one day behind the date rendered on the card. Validate the rendered
@@ -371,17 +391,25 @@ internal sealed class RacingResultClient(
                 expectedRunnerCount = starters.Count > 0 ? starters.Count : expectedRunnerCount;
                 foreach (var run in starters)
                 {
-                    if (!run.TryGetProperty("finish_position", out var positionValue) ||
-                        !positionValue.TryGetInt32(out var position) || position <= 0 ||
-                        !run.TryGetProperty("cloth_number", out var trapValue) ||
+                    if (!run.TryGetProperty("cloth_number", out var trapValue) ||
                         !trapValue.TryGetInt32(out var trap) || trap <= 0 ||
                         !run.TryGetProperty("greyhound", out var greyhound) ||
                         !greyhound.TryGetProperty("name", out var nameValue)) continue;
                     var name = Clean(nameValue.GetString());
+                    int? position = run.TryGetProperty("finish_position", out var positionValue) &&
+                        positionValue.ValueKind == JsonValueKind.Number && positionValue.TryGetInt32(out var placed) && placed > 0
+                        ? placed : null;
+                    var description = run.TryGetProperty("run_description", out var descriptionValue)
+                        ? Clean(descriptionValue.GetString()) : "";
+                    // A blank lower placing can mean the full result is not ready.
+                    // Only an explicit non-finisher closes that part of the field.
+                    if (position is null && !Regex.IsMatch(description,
+                        @"\b(DNF|Fell|Disqualified|Disq|Did\s+not\s+finish|Failed\s+to\s+finish|Pulled\s+up|Stopped)\b", RegexOptions.IgnoreCase)) continue;
                     var finishDistance = run.TryGetProperty("finish_distance", out var distanceValue)
                         ? Clean(distanceValue.GetString()) : null;
                     if (!string.IsNullOrWhiteSpace(name))
-                        runners.Add(new(name, position, "Finished", trap.ToString(CultureInfo.InvariantCulture), finishDistance));
+                        runners.Add(new(name, position, position.HasValue ? "Finished" : description,
+                            trap.ToString(CultureInfo.InvariantCulture), finishDistance));
                 }
             }
         }
@@ -403,6 +431,13 @@ internal sealed class RacingResultClient(
 
     private async Task<IDocument> GetDocumentAsync(string url, CancellationToken cancellationToken)
     {
+        if (url.StartsWith("https://www.sportinglife.com/greyhounds/racecards/", StringComparison.Ordinal) &&
+            url.Contains("/racecard/", StringComparison.Ordinal))
+        {
+            var captured = await SportingLifeFullBrowser.ReadAsync(url, cancellationToken);
+            if (captured is not null) return await _parser.ParseDocumentAsync(captured, cancellationToken);
+            throw new HttpRequestException("Sporting Life full-result capture is not ready; retained unresolved markets for retry.");
+        }
         using var response = await httpClient.GetAsync(url, cancellationToken);
         response.EnsureSuccessStatusCode();
         var html = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -678,7 +713,8 @@ internal sealed class RacingResultWorker(
                 // may add placings, but cannot replace a same-size book here.
                 var results = ResultSourceRace.ReadAsync([
                     token => betfredResultClient.FindResultsAsync(candidates, token),
-                    token => client.FindResultsAsync(candidates, token),
+                    async token => { await client.FindResultsAsync(candidates, token,
+                        async (page, ct) => { await ProcessResultAsync(page, candidates, ct); }); return []; },
                     token => betsApiResultClient.FindResultsAsync(candidates, token)],
                     ex => logger.LogWarning("Independent result source unavailable: {ErrorType}.", ex.GetType().Name), stoppingToken);
                 var settledEventIds = new HashSet<long>();

@@ -49,7 +49,7 @@ internal static class SportingLifeFastBrowser
         catch (Exception) when (!ct.IsCancellationRequested) { return null; }
     }
 
-    private static async Task<JsonDocument> CommandAsync(ClientWebSocket socket, int id, string method, object parameters, CancellationToken ct)
+    internal static async Task<JsonDocument> CommandAsync(ClientWebSocket socket, int id, string method, object parameters, CancellationToken ct)
     {
         var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { id, method, @params = parameters }));
         await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct);

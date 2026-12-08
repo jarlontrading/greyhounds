@@ -208,24 +208,28 @@ internal sealed class BetAhoyFeed(IConfiguration configuration, ILogger<BetAhoyF
         return quotes.Length == 1 ? quotes[0].Quote : null;
     }
 
-    public IReadOnlyList<FeedRunner> ApplyFallback(PricingEvent race, IReadOnlyList<FeedRunner> runners)
+    public IReadOnlyList<FeedRunner> ApplyFallback(PricingEvent race, IReadOnlyList<FeedRunner> runners, bool preferCompleteShow = false)
     {
         if (!configuration.GetValue("BetAhoy:UseFallbackPrices", false)) return runners;
-        var field = runners.Where(r => !r.ExplicitNonRunner).ToArray();
-        if (field.Length < 2 || field.Any(r => (r.HasPrice && r.EffectivePrice > 1) || r.PricingPrice is > 1))
+        var field = runners.Where(r => !r.ExplicitNonRunner && !GreyhoundShowMarketPlan.Vacant(r.Name)).ToArray();
+        if (field.Length < 2 ||
+            field.All(r => r.PricingSource == "BETFRED" && r.HasPrice && r.EffectivePrice > 1) ||
+            !preferCompleteShow && field.Any(r => (r.HasPrice && r.EffectivePrice > 1) || r.PricingPrice is > 1))
             return runners;
         lock (_gate)
         {
             if (Match(race.Meeting, race.StartTimeUnix) is not { } matched) return runners;
             var expected = field.Select(r => BetfairMarketMatcher.NormalizeRunner(r.Name)).ToHashSet();
+            var withdrawn = runners.Where(r => r.ExplicitNonRunner).Select(r => BetfairMarketMatcher.NormalizeRunner(r.Name)).ToHashSet();
             var actual = _outcomes.Values.Where(o => o.RaceId == matched.Key)
-                .Select(o => BetfairMarketMatcher.NormalizeRunner(o.Runner)).ToHashSet();
+                .Where(o => !GreyhoundShowMarketPlan.Vacant(o.Runner))
+                .Select(o => BetfairMarketMatcher.NormalizeRunner(o.Runner)).Where(name => !withdrawn.Contains(name)).ToHashSet();
             if (expected.Count != field.Length || !expected.SetEquals(actual)) return runners;
             var quotes = field.ToDictionary(r => r.CompetitorId, r => GetQuote(race.Meeting, race.StartTimeUnix, r.Name));
             if (quotes.Values.Any(q => q is null)) return runners;
-            return runners.Select(r => r.ExplicitNonRunner ? r : r with
+            return runners.Select(r => r.ExplicitNonRunner || GreyhoundShowMarketPlan.Vacant(r.Name) ? r : r with
             {
-                HasPrice = true, PricingPrice = quotes[r.CompetitorId]!.Price,
+                HasPrice = true, Price = quotes[r.CompetitorId]!.Price, PricingPrice = quotes[r.CompetitorId]!.Price,
                 PricingSource = "BETAHOY", SourceUpdatedAtUtc = quotes[r.CompetitorId]!.ObservedAtUtc
             }).ToArray();
         }

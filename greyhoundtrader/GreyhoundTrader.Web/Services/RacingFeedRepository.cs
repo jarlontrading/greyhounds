@@ -30,6 +30,9 @@ internal sealed partial class RacingFeedRepository
         }.ConnectionString;
     }
 
+    internal RacingFeedRepository(string connectionString, RacingMarketCalculator calculator, ILogger<RacingFeedRepository> logger)
+    { _connectionString = connectionString; _calculator = calculator; _logger = logger; }
+
     private MySqlConnection OpenConnection() => new(_connectionString);
 
     /// <summary>
@@ -1370,6 +1373,7 @@ internal sealed partial class RacingFeedRepository
     {
         if (feedRunners.Count < 2) return null;
         await EnsureLineMarketSchemaAsync(cancellationToken);
+        if (racingEvent.SportId == 4) await EnsureShowMarketSchemaAsync(cancellationToken);
         await using var connection = OpenConnection();
         await connection.OpenAsync(cancellationToken);
         await using var lockTimeout = await SessionLockWaitTimeout.ApplyAsync(connection, 2, cancellationToken);
@@ -1415,6 +1419,13 @@ internal sealed partial class RacingFeedRepository
         var markets = _calculator.Build(racingEvent, runners, configuration, indexPoints)
             .Select(market => market.MarketTypeId is 1010 or 1011 ? market with { Display = false } : market)
             .ToList();
+        if (!createSuspendedCard && await CreateShowMarketsAsync(connection, transaction, racingEvent, feedRunners,
+                runners, markets, configuration, cancellationToken))
+        {
+            configuration = await LoadConfigurationAsync(connection, transaction, racingEvent.EventId, cancellationToken);
+            markets = _calculator.Build(racingEvent, runners, configuration, indexPoints)
+                .Select(market => market.MarketTypeId is 1010 or 1011 ? market with { Display = false } : market).ToList();
+        }
         if (racingEvent.SportId == 4 && (configuration.MultiTrapsEnabled || configuration.TripleTrapsEnabled))
         {
             var multiLine = markets.FirstOrDefault(x => x.MarketTypeId == RacingMarketCalculator.MultiTrapsMarketType)
@@ -1535,7 +1546,7 @@ internal sealed partial class RacingFeedRepository
             """;
         foreach (var runner in runners.Where(r =>
                      r.CompetitorId > 0 && r.EffectivePrice > 1 &&
-                     r.PricingSource is "SPREADEX" or "BETSAPI" or "BETFRED" or "BET365_DIRECT"))
+                     r.PricingSource is "SPREADEX" or "BETSAPI" or "BETFRED" or "BETAHOY" or "BET365_DIRECT"))
         {
             var source = runner.PricingSource switch
             {

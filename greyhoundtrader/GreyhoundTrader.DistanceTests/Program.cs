@@ -3,10 +3,13 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.FileProviders;
 using System.Text.Json;
 
+if (args.Contains("--show-db-only")) { await GreyhoundShowMarketDbTests.Run(); return; }
+
 var assertions = 0;
 void Check(bool condition, string message) { assertions++; if (!condition) throw new Exception(message); }
 BetAhoyRecoveryTests.Run(Check);
 await SportingLifeFastResultTests.Run(Check);
+GreyhoundShowMarketTests.Run(Check);
 foreach (var active in new[] {0,1})
 {
     foreach(var eventName in new[]{"Monmore Meeting","Harlow Evening Meeting","Monmore Trap Challenge"})

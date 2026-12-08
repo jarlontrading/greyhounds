@@ -303,7 +303,7 @@ internal sealed class RacingFeedWorker(
                             .ToHashSet();
                         // Spreadex is intentionally not part of the initial greyhound
                         // source policy.
-                        runners = betAhoy.ApplyFallback(racingEvent, runners);
+                        runners = betAhoy.ApplyFallback(racingEvent, runners, preferCompleteShow: true);
                         var activeRunnerCount = runners.Count(runner =>
                             runner.HasPrice && !runner.ExplicitNonRunner);
                         var pricedRunnerCount = runners.Count(runner =>
