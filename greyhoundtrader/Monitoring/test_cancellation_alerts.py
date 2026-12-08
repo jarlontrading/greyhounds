@@ -1,4 +1,5 @@
 import tempfile
+import json
 import unittest
 from pathlib import Path
 
@@ -122,6 +123,41 @@ class CancellationAlertsTests(unittest.TestCase):
             Path(app["pauseFile"]).touch()
             alerts.check_app(self.db, app, True)
             start.assert_not_called()
+
+    def test_feed_failure_is_deduplicated_and_recovery_is_reported(self):
+        path = Path(self.directory.name) / "feed-health.json"
+        report = dict(checkedUtc="1970-01-01T00:01:40Z", phase="monitoring", budgetsReadable=True,
+                      components={"betahoy": dict(healthy=False, state="unhealthy", detail="Socket stale")})
+        path.write_text(json.dumps(report))
+        for now in (100, 129, 130, 140):
+            alerts.observe_feed_health(self.db, path, True, now)
+        self.assertEqual(len(self.pending()), 1)
+        report["components"]["betahoy"] = dict(healthy=True, state="healthy", detail="Fresh socket")
+        path.write_text(json.dumps(report))
+        alerts.observe_feed_health(self.db, path, True, 150)
+        self.assertEqual(len(self.pending()), 2)
+        self.assertIn("RECOVERED", self.pending()[-1][0])
+
+    def test_feed_alerts_require_opt_in_and_ignore_planned_startup(self):
+        path = Path(self.directory.name) / "feed-health.json"
+        report = dict(checkedUtc="1970-01-01T00:01:40Z", phase="starting", budgetsReadable=True,
+                      components={"betahoy": dict(healthy=False, state="unhealthy")})
+        path.write_text(json.dumps(report))
+        for now in (100, 140):
+            alerts.observe_feed_health(self.db, path, True, now)
+        self.assertEqual(self.pending(), [])
+        report["phase"] = "monitoring"
+        path.write_text(json.dumps(report))
+        for now in (100, 140):
+            alerts.observe_feed_health(self.db, path, False, now)
+        self.assertEqual(self.pending(), [])
+
+    def test_dead_feed_monitor_is_itself_alerted(self):
+        path = Path(self.directory.name) / "missing-feed-health.json"
+        alerts.observe_feed_health(self.db, path, True, 100)
+        alerts.observe_feed_health(self.db, path, True, 131)
+        self.assertEqual(len(self.pending()), 1)
+        self.assertIn("supervisor heartbeat", self.pending()[0][0])
 
 
 if __name__ == "__main__":

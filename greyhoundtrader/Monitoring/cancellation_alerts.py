@@ -70,6 +70,37 @@ def health_incident(db, scope, bad, detail, now=None):
             db.execute("DELETE FROM health_incidents WHERE scope=?", (scope,))
 
 
+def observe_feed_health(db, path, enabled=False, now=None):
+    if not path:
+        return None
+    now = time.time() if now is None else now
+    try:
+        report = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        checked = datetime.fromisoformat(report["checkedUtc"].replace("Z", "+00:00")).timestamp()
+        if not -5 <= now - checked < 90:
+            raise ValueError("Stale feed health report")
+    except Exception:
+        if enabled:
+            health_incident(db, "feed/supervisor", True,
+                            "Feed supervisor heartbeat is missing or stale; independent bounded recovery is configured.", now)
+        return {"fresh": False}
+    if enabled:
+        health_incident(db, "feed/supervisor", False, "Feed supervisor heartbeat is fresh again.", now)
+    suppressed = report.get("recoveryPaused", False) or report.get("phase") != "monitoring"
+    components = report.get("components", {})
+    if enabled and not suppressed:
+        health_incident(db, "feed/restart-state", not report.get("budgetsReadable", False),
+                        "Feed restart-budget state " + ("is readable." if report.get("budgetsReadable") else
+                        "cannot be read; automatic process recovery is blocked for review."), now)
+        for name, state in components.items():
+            if state.get("state") == "starting":
+                continue
+            health_incident(db, "feed/" + name, not state.get("healthy", False),
+                            "Feed health: " + name + "\n" + str(state.get("detail", "No detail supplied.")), now)
+    return {"fresh": True, "phase": report.get("phase"), "alertsEnabled": enabled,
+            "maintenancePaused": report.get("recoveryPaused", False), "components": components}
+
+
 def reserve_app_start(db, name, now=None):
     now = time.time() if now is None else now
     with db:
@@ -242,6 +273,8 @@ def run(config, once=False, read_only=False):
     try:
         while True:
             status = {"checkedUtc": utcnow(), "sources": {}}
+            status["feeds"] = observe_feed_health(db, config.get("feedHealthFile"),
+                                                 config.get("feedHealthAlertsEnabled", False))
             for app in config["apps"]:
                 storage_healthy = False
                 try:

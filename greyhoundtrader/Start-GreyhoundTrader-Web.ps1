@@ -23,6 +23,7 @@ if ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActi
 }
 
 try {
+    if (Get-CimInstance Win32_Process -Filter "Name='dotnet.exe'" | Where-Object { $_.CommandLine -match [regex]::Escape($web) }) { exit 0 }
     Start-Process -FilePath 'C:\Program Files\dotnet\dotnet.exe' `
         -ArgumentList @("`"$web`"", '--RacingTrader:Url', 'http://127.0.0.1:5287') -WorkingDirectory $webRoot `
         -WindowStyle Hidden -RedirectStandardOutput $startupLog `
