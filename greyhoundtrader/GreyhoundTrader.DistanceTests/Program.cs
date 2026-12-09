@@ -84,8 +84,8 @@ var challengeSnapshot = TrapChallengeService.BuildPublishingSnapshot(
     "Monmore EVE", [uniformTrapRace, uniformTrapRace with { EventId = 2, StartTimeUnix = 1_800_000_600 }])!;
 Check(challengeSnapshot.Event.EventId == TrapChallengeService.EventNamespace + uniformTrapRace.EventId &&
       challengeSnapshot.Event.Name == "Monmore Meeting" &&
-      challengeSnapshot.Event.StartTimeUnix == uniformTrapRace.StartTimeUnix,
-    "Trap Challenge Sportuno event has a stable unique ID, clean name and first-race start time");
+      challengeSnapshot.Event.StartTimeUnix == uniformTrapRace.StartTimeUnix - 1,
+    "Trap Challenge Sportuno event has a stable unique ID, clean name and starts one second before its first race");
 var eveningChallengeSnapshot = TrapChallengeService.BuildPublishingSnapshot(
     "Harlow EVE", [uniformTrapRace, uniformTrapRace with { EventId = 2, StartTimeUnix = 1_800_000_600 }],
     isEveningSession: true)!;
@@ -98,7 +98,7 @@ var earlierRaceSnapshot = TrapChallengeService.BuildPublishingSnapshot(
     [uniformTrapRace with { EventId = 99, StartTimeUnix = uniformTrapRace.StartTimeUnix - 600 }, uniformTrapRace],
     persistedChallengeId)!;
 Check(earlierRaceSnapshot.Event.EventId == persistedChallengeId &&
-      earlierRaceSnapshot.Event.StartTimeUnix == uniformTrapRace.StartTimeUnix - 600,
+      earlierRaceSnapshot.Event.StartTimeUnix == uniformTrapRace.StartTimeUnix - 601,
     "Persisted meeting event ID survives a newly discovered earlier first race");
 var challengeMarket = challengeSnapshot.Markets.Single();
 Check(TrapChallengePublishingWorker.Signature(challengeSnapshot) !=
@@ -129,12 +129,12 @@ Check(suspendedChallengeSnapshot.Event.Status == "2" &&
       suspendedChallengeSnapshot.Markets.Single().Selections.All(x => x.Active == 0 && x.Display == 1),
     "Suspended Trap Challenge publishes event status 2 and remains visible with inactive market and selections");
 Check(suspendedChallengeSnapshot.Event.Name == "Monmore Meeting" &&
-      suspendedChallengeSnapshot.Event.StartTimeUnix == 1_800_000_600 &&
+      suspendedChallengeSnapshot.Event.StartTimeUnix == 1_800_000_599 &&
       suspendedChallengeSnapshot.Event.EventId == challengeSnapshot.Event.EventId &&
       suspendedChallengeSnapshot.Markets.Single().MarketId == challengeMarket.MarketId &&
       suspendedChallengeSnapshot.Markets.Single().Selections.Select(s=>s.SelectionId)
           .SequenceEqual(challengeMarket.Selections.Select(s=>s.SelectionId)),
-    "Meeting follows the exact next unrun race while retaining IDs and OFF suspension");
+    "Meeting starts one second before the next unrun race while retaining IDs and OFF suspension");
 var unpricedFutureRace = uniformTrapRace with
 {
     EventId = 3,
@@ -147,11 +147,11 @@ var suspendedWithMissingPrices = TrapChallengeService.BuildPublishingSnapshot(
 Check(suspendedWithMissingPrices.Event.Status == "2" &&
       !suspendedWithMissingPrices.Markets.Single().Active,
     "A race-off suspension takes priority over missing prices in a later race");
-Check(suspendedWithMissingPrices.Event.StartTimeUnix == unpricedFutureRace.StartTimeUnix,
+Check(suspendedWithMissingPrices.Event.StartTimeUnix == unpricedFutureRace.StartTimeUnix - 1,
     "An unpriced next race still supplies the meeting timestamp");
 var inactiveUnrunSnapshot=TrapChallengeService.BuildPublishingSnapshot("Monmore",
     [uniformTrapRace with {Status="2",Active=false},unpricedFutureRace with {Active=false}])!;
-Check(inactiveUnrunSnapshot.Event.StartTimeUnix == unpricedFutureRace.StartTimeUnix,
+Check(inactiveUnrunSnapshot.Event.StartTimeUnix == unpricedFutureRace.StartTimeUnix - 1,
     "An inactive upcoming card is not mistaken for an OFF race when choosing its timestamp");
 TrapChallengeRaceInput WonBy(int eventId, int trap) => uniformTrapRace with
 {
